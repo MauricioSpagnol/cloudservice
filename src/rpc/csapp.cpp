@@ -11,6 +11,8 @@
 //   updatecsapp    — update the spec of a registered app on the blockchain
 
 #include "csapp/csapp.h"
+#include "script/standard.h"
+#include "chainparams.h"
 #include "rpc/server.h"
 #include "utilstrencodings.h"
 #include "utilmoneystr.h"
@@ -49,6 +51,7 @@ static UniValue CSAppDataToUniValue(const CSAppData& d)
     obj.pushKV("status",     statusStr);
     obj.pushKV("tx_hash",    d.txHash.GetHex());
     obj.pushKV("last_tx",    d.lastTxHash.GetHex());
+    obj.pushKV("revision",   (int)d.revision);
     return obj;
 }
 
@@ -160,6 +163,48 @@ static bool SignWithAddress(const std::string& address,
 #endif
 }
 
+// v2 rules apply to the block the next transaction would be mined in.
+static bool CSAppV2Active()
+{
+    return chainActive.Height() + 1 >= Params().GetConsensus().nCSAppSigHeight;
+}
+
+// Revision the signature must cover; also rejects changes that consensus would refuse.
+static uint32_t CurrentRevision(const std::string& deployId, const std::string& owner)
+{
+    CSAppData data;
+    if (!g_csappCache.GetApp(deployId, data))
+        throw std::runtime_error("App not found: " + deployId);
+    if (data.owner != owner)
+        throw std::runtime_error("Address is not the owner of this app");
+    return data.revision;
+}
+
+#ifdef ENABLE_WALLET
+// Burns the register fee to the output bound to (deployId, owner) and returns "fee=txid:n".
+static std::string PayRegisterFee(const std::string& deployId, const std::string& owner)
+{
+    const CScript script = CSAppFeeScript(deployId, owner);
+    const CAmount fee = Params().GetConsensus().nCSAppRegisterFee;
+    CReserveKey reservekey(pwalletMain);
+    std::vector<CRecipient> recipients;
+    recipients.push_back({script, fee, false});
+    CWalletTx wtx;
+    CAmount nFeeRequired = 0;
+    int nChangePos = -1;
+    std::string err;
+    if (!pwalletMain->CreateTransaction(recipients, wtx, reservekey, nFeeRequired, nChangePos, err))
+        throw JSONRPCError(RPC_WALLET_ERROR, "Failed to pay the CSApp fee: " + err);
+    if (!pwalletMain->CommitTransaction(wtx, reservekey))
+        throw JSONRPCError(RPC_WALLET_ERROR, "CSApp fee transaction was rejected");
+    for (unsigned int i = 0; i < wtx.vout.size(); i++) {
+        if (wtx.vout[i].scriptPubKey == script)
+            return strprintf("fee=%s:%u", wtx.GetHash().GetHex(), i);
+    }
+    throw JSONRPCError(RPC_WALLET_ERROR, "CSApp fee output not found");
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // registercsapp "deployment_id" "spec_json" "owner_address" locked_cscoin
 //               ( "ip_hint" )
@@ -209,9 +254,21 @@ UniValue registercsapp(const UniValue& params, bool fHelp)
     mutTx.csappIp           = ipHint;
     mutTx.csappLockedAmount = lockedAmount;
 
-    // Sign: message = deployId + owner + specJson + ipHint + amount_str
     std::string sigMsg = deployId + owner + specJson + ipHint +
                          strprintf("%d", lockedAmount);
+    if (CSAppV2Active()) {
+        CSAppData existing;
+        if (g_csappCache.GetApp(deployId, existing))
+            throw std::runtime_error("deployment_id already registered");
+        if (specJson.size() > Params().GetConsensus().nCSAppMaxSpecSize)
+            throw std::runtime_error("spec_json is too large");
+#ifdef ENABLE_WALLET
+        LOCK2(cs_main, pwalletMain->cs_wallet);
+        mutTx.csappIp = PayRegisterFee(deployId, owner);
+#endif
+        sigMsg = CSAppSignMessage(CSAPP_REGISTER_TX_TYPE, deployId, owner, specJson,
+                                  mutTx.csappIp, lockedAmount, 0);
+    }
     std::string errMsg;
     if (!SignWithAddress(owner, sigMsg, mutTx.csappSig, errMsg))
         throw JSONRPCError(RPC_WALLET_ERROR, "Failed to sign tx: " + errMsg);
@@ -264,6 +321,9 @@ UniValue stopcsapp(const UniValue& params, bool fHelp)
     mutTx.csappOwner        = owner;
 
     std::string sigMsg = deployId + owner + std::string("stop");
+    if (CSAppV2Active())
+        sigMsg = CSAppSignMessage(CSAPP_STOP_TX_TYPE, deployId, owner, "", "", 0,
+                                  CurrentRevision(deployId, owner));
     std::string errMsg;
     if (!SignWithAddress(owner, sigMsg, mutTx.csappSig, errMsg))
         throw JSONRPCError(RPC_WALLET_ERROR, "Failed to sign tx: " + errMsg);
@@ -322,6 +382,9 @@ UniValue updatecsapp(const UniValue& params, bool fHelp)
     mutTx.csappSpecJson     = specJson;
 
     std::string sigMsg = deployId + owner + specJson + std::string("update");
+    if (CSAppV2Active())
+        sigMsg = CSAppSignMessage(CSAPP_UPDATE_TX_TYPE, deployId, owner, specJson, "", 0,
+                                  CurrentRevision(deployId, owner));
     std::string errMsg;
     if (!SignWithAddress(owner, sigMsg, mutTx.csappSig, errMsg))
         throw JSONRPCError(RPC_WALLET_ERROR, "Failed to sign tx: " + errMsg);

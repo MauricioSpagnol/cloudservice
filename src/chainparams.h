@@ -262,6 +262,9 @@ bool SelectParamsFromCommandLine();
  */
 void UpdateNetworkUpgradeParameters(Consensus::UpgradeIndex idx, int nActivationHeight);
 
+/** Regtest only: height from which CSApp v2 rules apply. */
+void UpdateCSAppSigHeight(int nHeight);
+
 int validEHparameterList(EHparameters *ehparams, unsigned long blockheight, const CChainParams& params);
 
 #endif // BITCOIN_CHAINPARAMS_H

@@ -1993,6 +1993,23 @@ bool AcceptToMemoryPool(CTxMemPool& pool, CValidationState &state, const CTransa
             }
         }
 
+        // CSApp: owner signature, fee and limits (v2 rules). `view` still sees the
+        // mempool here, so an unconfirmed fee output counts.
+        if (tx.IsCSAppTx()) {
+            {
+                LOCK(pool.cs);
+                for (const auto& entry : pool.mapTx) {
+                    if (entry.GetTx().IsCSAppTx() && entry.GetTx().csappDeploymentId == tx.csappDeploymentId)
+                        return state.Invalid(false, REJECT_DUPLICATE, "bad-txns-csapp-mempool-conflict");
+                }
+            }
+            CSAppBlockView csappView;
+            if (!CheckCSAppTransaction(tx, (uint32_t)nextBlockHeight, Params().GetConsensus(),
+                                       view, csappView, state))
+                return error("AcceptToMemoryPool: CSApp tx %s rejected: %s",
+                             tx.GetHash().ToString(), state.GetRejectReason());
+        }
+
         // are the joinsplits' and sapling spends' requirements met in tx(valid anchors/nullifiers)?
         if (!view.HaveShieldedRequirements(tx))
             return state.Invalid(error("AcceptToMemoryPool: shielded requirements not met"),
@@ -3223,10 +3240,6 @@ static DisconnectResult DisconnectBlock(const CBlock& block, CValidationState& s
             }
         }
 
-        // Undo CSApp transactions
-        if (tx.IsCSAppTx())
-            ProcessCSAppTransaction(tx, (uint32_t)pindex->nHeight, /*fUndo=*/true);
-
         // Undo OPoI transactions (skip during VerifyDB — g_opoiCache is global and must not be
         // corrupted by DisconnectBlock calls that only operate on a local coins view copy)
         if (tx.IsOPoITx() && !fIsVerifying)
@@ -3456,6 +3469,7 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
     // mirrors ProcessOPoITransaction's own fUndo=true branch (the same one
     // DisconnectBlock uses) against whatever was applied so far, the moment this
     // function is about to return without having reached the very end.
+    CSAppBlockView csappView;
     std::vector<CTransaction> vAppliedOPoITxs;
     bool fOPoIConnectCommitted = false;
     struct OPoIConnectGuard {
@@ -3717,9 +3731,17 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                 }
             }
 
-            // Process CSApp transactions
-            if (tx.IsCSAppTx())
-                ProcessCSAppTransaction(tx, (uint32_t)pindex->nHeight);
+            // CSApp transactions: validated in block order against a block-local view.
+            // VerifyDB reconnects blocks whose changes are already in the cache.
+            if (tx.IsCSAppTx() && !fIsVerifying) {
+                if (!CheckCSAppTransaction(tx, (uint32_t)pindex->nHeight, chainparams.GetConsensus(),
+                                           view, csappView, state))
+                    return state.DoSTx(state.IsInvalid() ? 10 : 0,
+                                       error("ConnectBlock(): invalid CSApp tx %s: %s",
+                                             tx.GetHash().ToString(), state.GetRejectReason()),
+                                       REJECT_INVALID, state.GetRejectReason(), false, tx);
+                csappView.Apply(tx, (uint32_t)pindex->nHeight);
+            }
 
             // Process OPoI transactions — only on real connect, not TestBlockValidity or VerifyDB
             if (!fJustCheck && !fIsVerifying && tx.IsOPoITx()) {
@@ -3924,6 +3946,9 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
     // UTXO set itself is — no rollback attempted) — so any OPoI txs applied above
     // are here to stay. See opoiConnectGuard above.
     fOPoIConnectCommitted = true;
+
+    if (!fJustCheck && !fIsVerifying)
+        CommitCSAppBlock(csappView, pindex);
 
     // Write undo information to disk
     if (pindex->GetUndoPos().IsNull() || !pindex->IsValid(BLOCK_VALID_SCRIPTS))
@@ -4219,6 +4244,7 @@ bool static DisconnectTip(CValidationState &state, const CChainParams& chainpara
         assert(view.Flush());
         assert(fluxnodeCache.Flush());
         CRPCFluxnodeCache::ClearFluxnodeListCache();
+        DisconnectCSAppBlock(block.vtx, pindexDelete->pprev);
     }
     LogPrint("bench", "- Disconnect block: %.2fms\n", (GetTimeMicros() - nStart) * 0.001);
     uint256 sproutAnchorAfterDisconnect = pcoinsTip->GetBestAnchor(SPROUT);
@@ -4378,6 +4404,25 @@ bool static ConnectTip(CValidationState& state, const CChainParams& chainparams,
     // Remove conflicting transactions from the mempool.
     list<CTransaction> txConflicted;
     mempool.removeForBlock(pblock->vtx, pindexNew->nHeight, txConflicted, !IsInitialBlockDownload(chainparams));
+    // A pending CSApp change signed over the state this block replaced can never be
+    // mined, and it would block the app's next change while it sat in the mempool.
+    for (const CTransaction& tx : pblock->vtx) {
+        if (!tx.IsCSAppTx())
+            continue;
+        std::vector<CTransaction> stale;
+        {
+            LOCK(mempool.cs);
+            for (const auto& entry : mempool.mapTx) {
+                if (entry.GetTx().IsCSAppTx() && entry.GetTx().csappDeploymentId == tx.csappDeploymentId)
+                    stale.push_back(entry.GetTx());
+            }
+        }
+        for (const CTransaction& old : stale) {
+            std::list<CTransaction> removed;
+            mempool.remove(old, removed, false);
+            txConflicted.insert(txConflicted.end(), removed.begin(), removed.end());
+        }
+    }
 
 
     for (int currentTier = CUMULUS; currentTier != LAST; currentTier++) {

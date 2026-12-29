@@ -24,6 +24,7 @@
 #include "key_io.h"
 #endif
 #include "main.h"
+#include "csapp/csapp.h"
 #include "mempool_limit.h"
 #include "metrics.h"
 #include "miner.h"
@@ -248,6 +249,7 @@ void Shutdown()
         pblocktree = NULL;
         delete pFluxnodeDB;
         pFluxnodeDB = NULL;
+        CloseCSAppDB();
         delete pSnapshotDB;
         pSnapshotDB = NULL;
     }
@@ -1183,6 +1185,20 @@ bool AppInit2(boost::thread_group& threadGroup, CScheduler& scheduler)
         }
     }
 
+    if (mapArgs.count("-csappv2height")) {
+        if (Params().NetworkIDString() != "regtest") {
+            return InitError("-csappv2height may only be used on regtest.");
+        }
+        UpdateCSAppSigHeight(GetArg("-csappv2height", 0));
+    }
+    // Lets test scripts mine with the CPU (Equihash 48,5) instead of ZelHash.
+    if (mapArgs.count("-regtestzelhash") && !GetBoolArg("-regtestzelhash", true)) {
+        if (Params().NetworkIDString() != "regtest") {
+            return InitError("-regtestzelhash may only be used on regtest.");
+        }
+        UpdateNetworkUpgradeParameters(Consensus::UPGRADE_KAMIOOKA, Consensus::NetworkUpgrade::NO_ACTIVATION_HEIGHT);
+    }
+
     // ********************************************************* Step 4: application initialization: dir lock, daemonize, pidfile, debug log
 
     // Initialize libsodium
@@ -1605,6 +1621,9 @@ bool AppInit2(boost::thread_group& threadGroup, CScheduler& scheduler)
                 // Rebuild OPoI in-memory cache after VerifyDB so cache state matches
                 // the current chain tip without interference from VerifyDB's DisconnectBlock calls.
                 RebuildOPoICache();
+
+                OpenCSAppDB(fReindex);
+                LoadCSAppCache();
             } catch (const std::exception& e) {
                 if (fDebug) LogPrintf("%s\n", e.what());
                 strLoadError = _("Error opening block database");
@@ -1895,18 +1914,18 @@ bool AppInit2(boost::thread_group& threadGroup, CScheduler& scheduler)
     fArcane = getenv("UNMANAGED_FLUXBENCHD") != NULL;
 
     if ((fFluxnode || fluxnodeConfig.getCount() > -1) && fTxIndex == false) {
-        return InitError("Enabling Fluxnode support requires turning on transaction indexing."
+        return InitError("Enabling CSNode support requires turning on transaction indexing."
                          "Please add txindex=1 to your configuration and start with -reindex");
     }
 
     #if !defined(__linux)
         if (fFluxnode) {
-            return InitError("Fluxnode can be run only on Linux");
+            return InitError("CSNode can be run only on Linux");
         }
     #endif
 
     if (fFluxnode) {
-        LogPrintf("IS FLUXNODE\n");
+        LogPrintf("IS CSNODE\n");
         strFluxnodeAddr = GetArg("-csnodeaddr", "");
 
         LogPrintf(" addr %s\n", strFluxnodeAddr.c_str());
@@ -1925,7 +1944,7 @@ bool AppInit2(boost::thread_group& threadGroup, CScheduler& scheduler)
         fluxnodeOutPoint = COutPoint(hash, index);
 
         if (fluxnodeOutPoint.IsNull()) {
-            return InitError(_("Invalid fluxnode outpoint data. assign fluxnodeoutpoint and fluxnodeindex."));
+            return InitError(_("Invalid csnode outpoint data. assign csnodeoutpoint and csnodeindex."));
         }
 
         activeFluxnode.deterministicOutPoint = fluxnodeOutPoint;
@@ -1938,13 +1957,13 @@ bool AppInit2(boost::thread_group& threadGroup, CScheduler& scheduler)
             CPubKey pubkey;
 
             if (!obfuScationSigner.SetKey(strFluxnodePrivKey, errorMessage, key, pubkey)) {
-                return InitError(_("Invalid fluxnodeprivkey. Please see documenation."));
+                return InitError(_("Invalid csnodeprivkey. Please see documentation."));
             }
 
             activeFluxnode.pubKeyFluxnode = pubkey;
 
         } else {
-            return InitError(_("You must specify a fluxnodeprivkey in the configuration. Please see documentation for help."));
+            return InitError(_("You must specify a csnodeprivkey in the configuration. Please see documentation for help."));
         }
     }
 

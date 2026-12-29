@@ -22,6 +22,7 @@
 #include "hash.h"
 #include "key_io.h"
 #include "main.h"
+#include "csapp/csapp.h"
 #include "metrics.h"
 #include "net.h"
 #include "pow.h"
@@ -319,6 +320,30 @@ CBlockTemplate* CreateNewBlock(const CChainParams& chainparams, const CScript& s
                 if (nOPoIConf > 0)
                     dPriority += (double)100 * nOPoIConf;
             }
+
+            if (tx.IsCSAppTx()) {
+                CSAppBlockView csappView;
+                CValidationState csappState;
+                if (!CheckCSAppTransaction(tx, (uint32_t)nHeight, chainparams.GetConsensus(), view, csappView, csappState))
+                    continue;
+            }
+
+            // CSApp transactions (registercsapp/updatecsapp/stopcsapp) are built by the
+            // RPC with empty vin/vout and are signed by the owner key, so the loop above
+            // never runs for them either: dPriority stays 0 and nTotalIn - GetValueOut()
+            // is exactly 0. Once CreateNewBlock() reaches the fee-sorted phase, the
+            // free-transaction check further down skips every tx that is (priority 0,
+            // fee 0) as soon as nBlockMinSize (default 0) is reached, so a CSApp tx is
+            // only mined by a miner with a custom -blockminsize or by coincidence, and
+            // can sit in the mempool for dozens of blocks (an app that was just
+            // started/stopped on the marketplace keeps its old state meanwhile).
+            // Same age-based priority as OPoI txs just above; a node-local template
+            // policy only, never serialized or checked by ConnectBlock.
+            if (tx.IsCSAppTx()) {
+                int nCSAppConf = nHeight - (int)mi->GetHeight();
+                if (nCSAppConf > 0)
+                    dPriority += (double)100 * nCSAppConf;
+            }
             nTotalIn += tx.GetShieldedValueIn();
 
             if (fMissingInputs) continue;
@@ -348,6 +373,12 @@ CBlockTemplate* CreateNewBlock(const CChainParams& chainparams, const CScript& s
             // win a slot — still a node-local selection-policy value, not a
             // real fee charged to anyone, exactly like Fluxnode's.
             if (tx.IsOPoITx()) {
+                feeRate = CFeeRate (1 * CENT, nTxSize);
+            }
+
+            // CSApp txs have no real vin/vout either (see the priority boost above): give
+            // them the same fixed fee-rate floor so the free-tx skip does not drop them.
+            if (tx.IsCSAppTx()) {
                 feeRate = CFeeRate (1 * CENT, nTxSize);
             }
 

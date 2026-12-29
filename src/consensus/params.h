@@ -9,6 +9,7 @@
 
 #include "uint256.h"
 
+#include <limits>
 #include <boost/optional.hpp>
 
 namespace Consensus {
@@ -90,6 +91,14 @@ struct Params {
     bool fCoinbaseMustBeProtected;
 
     /** Needs to evenly divide MAX_SUBSIDY to avoid rounding errors. */
+    /** CSApp v2 rules (soft fork): owner signature, fee and limits are enforced from
+     * this height on. A plain height instead of a NetworkUpgrade so the consensus
+     * branch ID (and every wallet signature) stays unchanged. */
+    int nCSAppSigHeight = std::numeric_limits<int>::max();
+    /** Burned once per REGISTER, to an output bound to the deployment id and owner. */
+    int64_t nCSAppRegisterFee = 100000000;
+    unsigned int nCSAppMaxSpecSize = 16384;
+
     int nSubsidySlowStartInterval;
     /**
      * Shift based on a linear ramp for slow start:
